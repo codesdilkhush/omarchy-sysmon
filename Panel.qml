@@ -23,6 +23,8 @@ Panel {
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
   property bool showPercentage: setting("showPercentage", false) === true
   property string defaultTop: setting("defaultTop", "btop")
+  // Threshold notifications (hot CPU/GPU, low battery, full disk/RAM, firewall off, ...)
+  property bool alertsEnabled: setting("alerts", true) !== false
 
   property var availableTops: ["btop"]
   readonly property var advancedTops: availableTops.filter(function(t) { return t !== "top" || availableTops.length === 1 })
@@ -55,6 +57,24 @@ Panel {
     if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + " MB"
     if (bytes >= 1024) return (bytes / 1024).toFixed(0) + " KB"
     return Math.round(bytes) + " B"
+  }
+
+  function formatProcMem(mb) {
+    if (!mb || mb <= 0) return "0 MB"
+    if (mb < 10) return mb.toFixed(1) + " MB"
+    return Math.round(mb) + " MB"
+  }
+
+  function toggleAlerts() {
+    alertsEnabled = !alertsEnabled
+    root.settings = Object.assign({}, root.settings, { alerts: alertsEnabled })
+    if (root.bar && root.bar.shell) root.bar.shell.updateEntryInline(root.moduleName, root.settings)
+    root.notify("low", "System Monitor alerts " + (alertsEnabled ? "on" : "off"),
+      alertsEnabled ? "You'll be notified about heat, low battery, full disks and more." : "Threshold notifications are muted.")
+  }
+
+  function notify(urgency, title, body) {
+    Quickshell.execDetached(["notify-send", "-a", "System Monitor", "-u", urgency, title, body])
   }
 
   function togglePercentage() {
@@ -120,10 +140,11 @@ Panel {
     launchSystemMonitor()
   }
 
-  function killProcess(pid, force) {
+  // The script signals the process and reports the outcome (ended, already
+  // gone, not permitted, ignored SIGTERM) as a desktop notification.
+  function killProcess(pid, force, name) {
     if (!pid) return
-    var sig = force ? "-9" : "-15"
-    Quickshell.execDetached(["kill", sig, String(pid)])
+    Quickshell.execDetached([root.statsScript, "kill", String(pid), force ? "KILL" : "TERM", String(name || "Process")])
     killRefreshTimer.restart()
   }
 
@@ -158,7 +179,8 @@ Panel {
     function hide(): void { root.close() }
     function toggle(): void { root.toggle() }
     function togglePercentage(): void { root.togglePercentage() }
-    function setTab(tab: int): void { root.currentTab = tab }
+    function setTab(tab: int): void { root.currentTab = Math.max(0, Math.min(2, tab)) }
+    function toggleAlerts(): void { root.toggleAlerts() }
     function sortProcesses(by: string): void {
       if (by === root.procSortBy) {
         root.procSortDesc = !root.procSortDesc
@@ -171,7 +193,7 @@ Panel {
     function openSystemManager(): void { root.launchSystemMonitor() }
     function launch(monitor: string): void { root.launchSystemMonitor(monitor) }
     function setDefault(monitor: string): void { root.setDefaultTop(monitor) }
-    function kill(pid: int): void { root.killProcess(pid, false) }
+    function kill(pid: int): void { root.killProcess(pid, false, "PID " + pid) }
   }
 
   Commons.Translations {
@@ -188,6 +210,8 @@ Panel {
   property int gpuTemp: 0
   property string gpuName: "GPU"
   property string gpuClock: ""
+  property bool gpuAsleep: false
+  property bool gpuTempShared: false
   property real prevGpuRc6: 0
   property real prevGpuTime: 0
 
@@ -195,18 +219,25 @@ Panel {
   property int batteryPercent: 0
   property string batteryStatus: ""
   property string batteryPowerW: "0.0"
+  property int batteryMinutes: -1
 
-  property string memUsedGb: "0.0"
-  property string memTotalGb: "0.0"
+  property int memUsedMb: 0
+  property int memTotalMb: 0
   property int memPercent: 0
 
-  property string swapUsedGb: "0.0"
-  property string swapTotalGb: "0.0"
+  property int swapUsedMb: 0
+  property int swapTotalMb: 0
   property int swapPercent: 0
 
   property string diskUsed: "0G"
   property string diskTotal: "0G"
   property int diskPercent: 0
+
+  property string homeUsed: ""
+  property string homeTotal: ""
+  property int homePercent: 0
+
+  property string currentUser: ""
 
   property string loadStr: "0.00"
   property int cores: 1
@@ -249,9 +280,123 @@ Panel {
   property int connTotal: 0
   property int listenCount: 0
 
+  // Alert bookkeeping: each alert fires once, then re-arms only after the value
+  // has clearly recovered (hysteresis), so a reading hovering at the threshold
+  // can't spam notifications.
+  property var alertState: ({})
+  property var prevFwActive: null
+  property string prevFwName: ""
+  property real highCpuSince: 0
+  property int fullSamplesWanted: 0
+  property real lastFullSampleMs: 0
+  property int statsFailures: 0
+
+  readonly property string statsScript: String(Qt.resolvedUrl("sysmon-stats.sh")).replace(/^file:\/\//, "")
+
+  function formatMinutes(m) {
+    if (m === undefined || m < 0) return ""
+    var h = Math.floor(m / 60), mm = Math.round(m % 60)
+    return h > 0 ? (h + "h " + (mm < 10 ? "0" : "") + mm + "m") : (mm + "m")
+  }
+
+  function setAlert(key, value) {
+    var next = Object.assign({}, alertState)
+    next[key] = value
+    alertState = next
+  }
+
+  function alertEdge(key, fireWhen, rearmWhen, urgency, title, body) {
+    var fired = alertState[key] === true
+    if (!fired && fireWhen) {
+      setAlert(key, true)
+      if (alertsEnabled) notify(urgency, title, body)
+    } else if (fired && rearmWhen) {
+      setAlert(key, false)
+    }
+  }
+
+  function procsFresh(nowMs) {
+    return nowMs - lastFullSampleMs <= 5000 && allProcs.length > 0
+  }
+
+  function topCpuHint(nowMs) {
+    if (!procsFresh(nowMs) || topProcs.length === 0) return ""
+    var p = topProcs[0]
+    return " Top: " + (p.name || p.comm) + " (" + (p.cpu || 0).toFixed(0) + "%)."
+  }
+
+  function topMemHint(nowMs) {
+    if (!procsFresh(nowMs)) return ""
+    var best = null
+    for (var i = 0; i < allProcs.length; i++)
+      if (!best || (allProcs[i].mem || 0) > (best.mem || 0)) best = allProcs[i]
+    return best ? (" Largest: " + (best.name || best.comm) + " (" + formatProcMem(best.mem) + ").") : ""
+  }
+
+  function checkAlerts(nowMs) {
+    alertEdge("cpuTemp", cpuTemp >= 90, cpuTemp > 0 && cpuTemp <= 80, "critical",
+      "CPU is running hot", "CPU at " + cpuTemp + "°C." + topCpuHint(nowMs))
+    alertEdge("gpuTemp", !gpuTempShared && gpuTemp >= 90, gpuTemp <= 80, "critical",
+      gpuName + " is running hot", "GPU at " + gpuTemp + "°C.")
+    alertEdge("mem", memPercent >= 92, memPercent <= 85, "critical",
+      "Memory almost full", memUsedMb + " / " + memTotalMb + " MB in use." + topMemHint(nowMs))
+    alertEdge("disk", diskPercent >= 90, diskPercent <= 87, "normal",
+      "Disk almost full", "/ is " + diskPercent + "% full (" + diskUsed + " of " + diskTotal + ").")
+    alertEdge("home", homeTotal !== "" && homePercent >= 90, homePercent <= 87, "normal",
+      "Home disk almost full", "/home is " + homePercent + "% full (" + homeUsed + " of " + homeTotal + ").")
+
+    var discharging = batteryStatus === "Discharging"
+    var left = batteryMinutes > 0 ? (" About " + formatMinutes(batteryMinutes) + " left.") : ""
+    alertEdge("bat15", hasBattery && discharging && batteryPercent <= 15 && batteryPercent > 5,
+      !discharging || batteryPercent >= 20, "normal", "Battery low", batteryPercent + "% remaining." + left)
+    alertEdge("bat5", hasBattery && discharging && batteryPercent <= 5,
+      !discharging || batteryPercent >= 10, "critical", "Battery critically low", batteryPercent + "% remaining. Plug in now." + left)
+
+    // Firewall: notify on change only, never just because it was off at login.
+    if (prevFwActive === true && !fwActive && alertsEnabled)
+      notify("critical", "Firewall turned off", prevFwName + " is no longer active.")
+    else if (prevFwActive === false && fwActive && alertsEnabled)
+      notify("low", "Firewall on", fwName + " is active.")
+    prevFwActive = fwActive
+    prevFwName = fwName
+
+    // Sustained CPU load: >=90% for a minute. When the panel is closed the bar
+    // samples skip the process list, so ask for two full samples first (the
+    // first only seeds the per-process deltas) and name the culprit.
+    if (cpuPercent >= 90) {
+      if (highCpuSince === 0) highCpuSince = nowMs
+    } else if (cpuPercent < 70) {
+      highCpuSince = 0
+      if (alertState.cpuBusy === true) setAlert("cpuBusy", false)
+    }
+    if (highCpuSince > 0 && nowMs - highCpuSince >= 60000 && alertState.cpuBusy !== true) {
+      if (root.opened || (fullSamplesWanted === 0 && procsFresh(nowMs))) {
+        setAlert("cpuBusy", true)
+        if (alertsEnabled)
+          notify("normal", "CPU busy for over a minute", "CPU at " + cpuPercent + "%." + topCpuHint(nowMs))
+      } else if (fullSamplesWanted === 0) {
+        fullSamplesWanted = 2
+      }
+    }
+  }
+
+  function handleStatsOutput(raw) {
+    if (parseStats(raw)) {
+      if (statsFailures >= 3) notify("low", "System Monitor recovered", "Stats are updating again.")
+      statsFailures = 0
+      return
+    }
+    statsFailures++
+    if (statsFailures === 3)
+      notify("critical", "System Monitor stopped updating",
+        "sysmon-stats.sh returned no valid data. Run it in a terminal to see the error.")
+  }
+
   function parseStats(raw) {
     try {
       var data = JSON.parse(raw)
+      var nowMs = data.timestamp_ms || data.gpu_timestamp_ms || Date.now()
+      var fullSample = data.mode !== "lite"
       if (prevCpuTotal > 0 && data.cpu_total > prevCpuTotal) {
         var dIdle = data.cpu_idle - prevCpuIdle
         var dTotal = data.cpu_total - prevCpuTotal
@@ -264,9 +409,14 @@ Panel {
 
       gpuName = data.gpu_name || "GPU"
       gpuClock = data.gpu_clock || ""
+      gpuAsleep = data.gpu_asleep === true
+      gpuTempShared = data.gpu_temp_shared === true
 
-      if (data.gpu_pct !== undefined && data.gpu_pct > 0) {
-        gpuPercent = Math.max(0, Math.min(100, Math.round(data.gpu_pct)))
+      // Only Intel reports idle residency; AMD/NVIDIA report busy % directly.
+      // (Treating an idle 0% busy reading as "no data" used to fall through to
+      // the residency maths with a constant 0 and show the GPU as 100% busy.)
+      if (data.gpu_source !== "rc6") {
+        gpuPercent = gpuAsleep ? 0 : Math.max(0, Math.min(100, Math.round(data.gpu_pct || 0)))
       } else if (data.gpu_rc6_ms !== undefined && data.gpu_timestamp_ms !== undefined) {
         if (prevGpuTime > 0 && data.gpu_timestamp_ms > prevGpuTime) {
           var dt = data.gpu_timestamp_ms - prevGpuTime
@@ -280,6 +430,9 @@ Panel {
         prevGpuTime = data.gpu_timestamp_ms
       }
 
+      // Counters belong to one interface; when the route moves (Wi-Fi -> VPN,
+      // Ethernet plugged in) start the rate over instead of showing a spike.
+      if ((data.net_iface || "") !== netInterface) prevNetTime = 0
       netInterface = data.net_iface || ""
       if (data.net_rx_bytes !== undefined && data.net_tx_bytes !== undefined && data.gpu_timestamp_ms !== undefined) {
         if (prevNetTime > 0 && data.gpu_timestamp_ms > prevNetTime) {
@@ -299,34 +452,44 @@ Panel {
         netTxTotalStr = root.formatBytes(data.net_tx_bytes)
       }
 
-      if (data.available_tops && data.available_tops.length > 0) {
+      if (fullSample && data.available_tops && data.available_tops.length > 0) {
         availableTops = data.available_tops
       }
+      if (data.user) currentUser = data.user
 
-      memUsedGb = (data.mem_used_mb / 1024).toFixed(1)
-      memTotalGb = (data.mem_total_mb / 1024).toFixed(1)
+      memUsedMb = data.mem_used_mb || 0
+      memTotalMb = data.mem_total_mb || 0
       memPercent = Math.round(data.mem_pct)
 
-      swapUsedGb = (data.swap_used_mb / 1024).toFixed(1)
-      swapTotalGb = (data.swap_total_mb / 1024).toFixed(1)
+      swapUsedMb = data.swap_used_mb || 0
+      swapTotalMb = data.swap_total_mb || 0
       swapPercent = Math.round(data.swap_pct)
 
       diskUsed = data.disk_used || "0G"
       diskTotal = data.disk_total || "0G"
       diskPercent = data.disk_pct || 0
+      homeUsed = data.home_used || ""
+      homeTotal = data.home_total || ""
+      homePercent = data.home_pct || 0
 
       cpuTemp = data.cpu_temp || 0
       gpuTemp = data.gpu_temp || 0
       hasBattery = data.has_battery || false
       batteryPercent = data.battery_pct !== undefined ? Math.round(data.battery_pct) : 0
       batteryStatus = data.battery_status || ""
-      batteryPowerW = data.battery_power_w !== undefined ? String(data.battery_power_w) : "0.0"
+      batteryPowerW = data.battery_power_w !== undefined ? Number(data.battery_power_w).toFixed(1) : "0.0"
+      batteryMinutes = data.battery_minutes !== undefined ? data.battery_minutes : -1
 
       loadStr = (data.load_1 || 0).toFixed(2)
       cores = data.cores || 1
       threads = data.threads || cores
-      topProcs = data.top_procs || []
-      allProcs = data.all_procs || []
+      // Bar-only (lite) samples carry no process list: keep the last one.
+      if (fullSample) {
+        topProcs = data.top_procs || []
+        allProcs = data.all_procs || []
+        lastFullSampleMs = nowMs
+        if (fullSamplesWanted > 0) fullSamplesWanted--
+      }
       netProcs = data.net_procs || []
       netConns = data.net_conns || []
 
@@ -338,13 +501,21 @@ Panel {
       listenCount = data.listen_count || 0
 
       hasData = true
+      checkAlerts(nowMs)
+      return true
     } catch (e) {
-      // ignore parse error
+      return false
     }
   }
 
+  // Full samples (process list) only while the panel is open, or when an
+  // alert needs to name a process; the bar itself only needs the cheap fields.
   function refresh() {
-    if (!statsProc.running) statsProc.running = true
+    if (statsProc.running) return
+    statsProc.command = (root.opened || root.fullSamplesWanted > 0)
+      ? [root.statsScript]
+      : [root.statsScript, "--lite"]
+    statsProc.running = true
   }
 
   onOpenedChanged: {
@@ -355,10 +526,10 @@ Panel {
 
   Process {
     id: statsProc
-    command: [String(Qt.resolvedUrl("sysmon-stats.sh")).replace(/^file:\/\//, "")]
+    command: [root.statsScript, "--lite"]
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.parseStats(text)
+      onStreamFinished: root.handleStatsOutput(text)
     }
   }
 
@@ -377,7 +548,7 @@ Panel {
     text: "\uf2db"
     labelText: root.showPercentage && !root.vertical ? (root.cpuPercent + "%") : ""
     slotSize: root.showPercentage && !root.vertical ? Style.bar.iconSlot * 2 : Style.bar.iconSlot
-    tooltipText: strings.t("sysmon.tooltip").arg(root.cpuPercent).arg(root.gpuPercent).arg(root.memPercent) + " (" + root.memUsedGb + "G / " + root.memTotalGb + "G)\n↓ " + root.netDownStr + "  ↑ " + root.netUpStr + (root.hasBattery ? ("\nBattery: " + root.batteryPercent + "% (" + root.batteryStatus + ")") : "") + "\nFirewall: " + (root.fwActive ? (root.fwName + " (Active)") : "Inactive") + " | " + root.connInbound + " in · " + root.connOutbound + " out"
+    tooltipText: "CPU: " + root.cpuPercent + "% | GPU: " + root.gpuPercent + "% | RAM: " + root.memUsedMb + " / " + root.memTotalMb + " MB\n↓ " + root.netDownStr + "  ↑ " + root.netUpStr + (root.hasBattery ? ("\nBattery: " + root.batteryPercent + "% (" + root.batteryStatus + (root.batteryMinutes > 0 ? (", " + root.formatMinutes(root.batteryMinutes) + (root.batteryStatus === "Charging" ? " to full" : " left")) : "") + ")") : "") + "\nFirewall: " + (root.fwActive ? (root.fwName + " (Active)") : "Inactive") + " | " + root.connInbound + " in · " + root.connOutbound + " out"
     active: root.opened || root.cpuPercent >= 85 || root.gpuPercent >= 85
     activeColor: (root.cpuPercent >= 85 || root.gpuPercent >= 85) ? root.urgentColor : root.accentColor
     onPressed: function(b) {
@@ -526,24 +697,24 @@ Panel {
           }
 
           MetricBar {
-            label: strings.t("sysmon.gpu") + (root.gpuTemp > 0 ? (" (" + root.gpuTemp + "°C)") : "")
-            valueText: (root.gpuClock ? (root.gpuClock + " · ") : "") + root.gpuPercent + "%"
+            label: strings.t("sysmon.gpu") + (root.gpuTemp > 0 && !root.gpuAsleep ? (" (" + root.gpuTemp + "°C" + (root.gpuTempShared ? ", package" : "") + ")") : "")
+            valueText: root.gpuAsleep ? "Asleep" : ((root.gpuClock ? (root.gpuClock + " · ") : "") + root.gpuPercent + "%")
             fraction: root.gpuPercent / 100.0
             urgentThreshold: 0.85
           }
 
           MetricBar {
             label: strings.t("sysmon.memory")
-            valueText: root.memUsedGb + " / " + root.memTotalGb + " GB (" + root.memPercent + "%)"
-            fraction: root.memPercent / 100.0
+            valueText: root.memUsedMb + " / " + root.memTotalMb + " MB"
+            fraction: root.memTotalMb > 0 ? (root.memUsedMb / root.memTotalMb) : 0
             urgentThreshold: 0.85
           }
 
           MetricBar {
-            visible: Number(root.swapTotalGb) > 0
+            visible: root.swapTotalMb > 0
             label: strings.t("sysmon.swap")
-            valueText: root.swapUsedGb + " / " + root.swapTotalGb + " GB (" + root.swapPercent + "%)"
-            fraction: root.swapPercent / 100.0
+            valueText: root.swapUsedMb + " / " + root.swapTotalMb + " MB"
+            fraction: root.swapTotalMb > 0 ? (root.swapUsedMb / root.swapTotalMb) : 0
             urgentThreshold: 0.85
           }
 
@@ -554,11 +725,20 @@ Panel {
             urgentThreshold: 0.90
           }
 
+          MetricBar {
+            visible: root.homeTotal !== ""
+            label: "Disk (/home)"
+            valueText: root.homeUsed + " / " + root.homeTotal + " (" + root.homePercent + "%)"
+            fraction: root.homePercent / 100.0
+            urgentThreshold: 0.90
+          }
+
           // Battery Monitor Row
           MetricBar {
             visible: root.hasBattery
             label: strings.t("sysmon.battery") + (root.batteryStatus ? (" (" + root.batteryStatus + ")") : "")
-            valueText: (Number(root.batteryPowerW) > 0 ? (root.batteryPowerW + "W · ") : "") + root.batteryPercent + "%"
+            valueText: (root.batteryMinutes > 0 ? (root.formatMinutes(root.batteryMinutes) + " · ") : "")
+              + (Number(root.batteryPowerW) > 0 ? (root.batteryPowerW + "W · ") : "") + root.batteryPercent + "%"
             fraction: root.batteryPercent / 100.0
             urgentThreshold: 0.20
             invertUrgent: true
@@ -619,7 +799,7 @@ Panel {
                 Text {
                   id: topRamLabel
                   textFormat: Text.PlainText
-                  text: (modelData.mem || 0).toFixed(1) + "% RAM"
+                  text: root.formatProcMem(modelData.mem)
                   color: root.foreground
                   opacity: 0.65
                   font.family: root.fontFamily
@@ -682,7 +862,7 @@ Panel {
                       verticalPadding: Style.space(3)
                       bordered: true
                       onClicked: {
-                        root.killProcess(modelData.pid, false)
+                        root.killProcess(modelData.pid, false, modelData.name)
                         topKillMenu.close()
                       }
                     }
@@ -697,7 +877,7 @@ Panel {
                       verticalPadding: Style.space(3)
                       bordered: true
                       onClicked: {
-                        root.killProcess(modelData.pid, true)
+                        root.killProcess(modelData.pid, true, modelData.name)
                         topKillMenu.close()
                       }
                     }
@@ -862,13 +1042,13 @@ Panel {
             }
 
             Item {
-              width: Math.max(0, parent.width - Style.space(170) - Style.space(75) - Style.space(65))
+              width: Math.max(0, parent.width - Style.space(170) - Style.space(65) - Style.space(75))
               height: 1
             }
 
             // Interactive CPU Header
             Item {
-              width: Style.space(75)
+              width: Style.space(65)
               height: Style.space(18)
               anchors.verticalCenter: parent.verticalCenter
 
@@ -902,7 +1082,7 @@ Panel {
 
             // Interactive RAM Header
             Item {
-              width: Style.space(65)
+              width: Style.space(75)
               height: Style.space(18)
               anchors.verticalCenter: parent.verticalCenter
 
@@ -1002,7 +1182,7 @@ Panel {
 
                   // Non-user badge (e.g. root)
                   Rectangle {
-                    visible: modelData.user && modelData.user !== "dilkhush" && modelData.user !== ""
+                    visible: !!modelData.user && modelData.user !== root.currentUser
                     width: userBadgeLabel.implicitWidth + Style.space(4)
                     height: Style.space(14)
                     radius: Style.space(2)
@@ -1023,14 +1203,14 @@ Panel {
                 }
 
                 Item {
-                  width: Math.max(0, parent.width - Style.space(170) - Style.space(75) - Style.space(65))
+                  width: Math.max(0, parent.width - Style.space(170) - Style.space(65) - Style.space(75))
                   height: 1
                 }
 
                 Text {
                   textFormat: Text.PlainText
                   text: (modelData.cpu || 0).toFixed(1) + "%"
-                  width: Style.space(75)
+                  width: Style.space(65)
                   horizontalAlignment: Text.AlignRight
                   color: (modelData.cpu || 0) > 20 ? root.urgentColor : root.foreground
                   font.family: root.fontFamily
@@ -1041,8 +1221,8 @@ Panel {
 
                 Text {
                   textFormat: Text.PlainText
-                  text: (modelData.mem || 0).toFixed(1) + "%"
-                  width: Style.space(65)
+                  text: root.formatProcMem(modelData.mem)
+                  width: Style.space(75)
                   horizontalAlignment: Text.AlignRight
                   color: root.foreground
                   opacity: 0.65
@@ -1105,7 +1285,7 @@ Panel {
                     verticalPadding: Style.space(3)
                     bordered: true
                     onClicked: {
-                      root.killProcess(modelData.pid, false)
+                      root.killProcess(modelData.pid, false, modelData.name)
                       itemKillMenu.close()
                     }
                   }
@@ -1120,7 +1300,7 @@ Panel {
                     verticalPadding: Style.space(3)
                     bordered: true
                     onClicked: {
-                      root.killProcess(modelData.pid, true)
+                      root.killProcess(modelData.pid, true, modelData.name)
                       itemKillMenu.close()
                     }
                   }
