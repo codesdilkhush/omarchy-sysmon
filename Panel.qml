@@ -262,8 +262,8 @@ Panel {
       prevCpuIdle = data.cpu_idle
       prevCpuTotal = data.cpu_total
 
-      gpuName = data.gpu_name || "GPU"
-      gpuClock = data.gpu_clock || ""
+      if (data.gpu_name !== undefined) gpuName = data.gpu_name || "GPU"
+      if (data.gpu_clock !== undefined) gpuClock = data.gpu_clock || ""
 
       if (data.gpu_pct !== undefined && data.gpu_pct > 0) {
         gpuPercent = Math.max(0, Math.min(100, Math.round(data.gpu_pct)))
@@ -280,7 +280,7 @@ Panel {
         prevGpuTime = data.gpu_timestamp_ms
       }
 
-      netInterface = data.net_iface || ""
+      if (data.net_iface !== undefined) netInterface = data.net_iface || ""
       if (data.net_rx_bytes !== undefined && data.net_tx_bytes !== undefined && data.gpu_timestamp_ms !== undefined) {
         if (prevNetTime > 0 && data.gpu_timestamp_ms > prevNetTime) {
           var dtNet = (data.gpu_timestamp_ms - prevNetTime) / 1000.0
@@ -303,39 +303,39 @@ Panel {
         availableTops = data.available_tops
       }
 
-      memUsedGb = (data.mem_used_mb / 1024).toFixed(1)
-      memTotalGb = (data.mem_total_mb / 1024).toFixed(1)
-      memPercent = Math.round(data.mem_pct)
+      if (data.mem_used_mb !== undefined) memUsedGb = (data.mem_used_mb / 1024).toFixed(1)
+      if (data.mem_total_mb !== undefined) memTotalGb = (data.mem_total_mb / 1024).toFixed(1)
+      if (data.mem_pct !== undefined) memPercent = Math.round(data.mem_pct)
 
-      swapUsedGb = (data.swap_used_mb / 1024).toFixed(1)
-      swapTotalGb = (data.swap_total_mb / 1024).toFixed(1)
-      swapPercent = Math.round(data.swap_pct)
+      if (data.swap_used_mb !== undefined) swapUsedGb = (data.swap_used_mb / 1024).toFixed(1)
+      if (data.swap_total_mb !== undefined) swapTotalGb = (data.swap_total_mb / 1024).toFixed(1)
+      if (data.swap_pct !== undefined) swapPercent = Math.round(data.swap_pct)
 
-      diskUsed = data.disk_used || "0G"
-      diskTotal = data.disk_total || "0G"
-      diskPercent = data.disk_pct || 0
+      if (data.disk_used !== undefined) diskUsed = data.disk_used || "0G"
+      if (data.disk_total !== undefined) diskTotal = data.disk_total || "0G"
+      if (data.disk_pct !== undefined) diskPercent = data.disk_pct || 0
 
-      cpuTemp = data.cpu_temp || 0
-      gpuTemp = data.gpu_temp || 0
-      hasBattery = data.has_battery || false
-      batteryPercent = data.battery_pct !== undefined ? Math.round(data.battery_pct) : 0
-      batteryStatus = data.battery_status || ""
-      batteryPowerW = data.battery_power_w !== undefined ? String(data.battery_power_w) : "0.0"
+      if (data.cpu_temp !== undefined) cpuTemp = data.cpu_temp || 0
+      if (data.gpu_temp !== undefined) gpuTemp = data.gpu_temp || 0
+      if (data.has_battery !== undefined) hasBattery = data.has_battery || false
+      if (data.battery_pct !== undefined) batteryPercent = Math.round(data.battery_pct)
+      if (data.battery_status !== undefined) batteryStatus = data.battery_status || ""
+      if (data.battery_power_w !== undefined) batteryPowerW = String(data.battery_power_w)
 
-      loadStr = (data.load_1 || 0).toFixed(2)
-      cores = data.cores || 1
-      threads = data.threads || cores
-      topProcs = data.top_procs || []
-      allProcs = data.all_procs || []
-      netProcs = data.net_procs || []
-      netConns = data.net_conns || []
+      if (data.load_1 !== undefined) loadStr = (data.load_1 || 0).toFixed(2)
+      if (data.cores !== undefined) cores = data.cores || 1
+      if (data.threads !== undefined) threads = data.threads || cores
+      if (data.top_procs !== undefined) topProcs = data.top_procs || []
+      if (data.all_procs !== undefined) allProcs = data.all_procs || []
+      if (data.net_procs !== undefined) netProcs = data.net_procs || []
+      if (data.net_conns !== undefined) netConns = data.net_conns || []
 
-      fwName = data.fw_name || "None"
-      fwActive = data.fw_active === true
-      connInbound = data.conn_inbound || 0
-      connOutbound = data.conn_outbound || 0
-      connTotal = data.conn_total || 0
-      listenCount = data.listen_count || 0
+      if (data.fw_name !== undefined) fwName = data.fw_name || "None"
+      if (data.fw_active !== undefined) fwActive = data.fw_active === true
+      if (data.conn_inbound !== undefined) connInbound = data.conn_inbound || 0
+      if (data.conn_outbound !== undefined) connOutbound = data.conn_outbound || 0
+      if (data.conn_total !== undefined) connTotal = data.conn_total || 0
+      if (data.listen_count !== undefined) listenCount = data.listen_count || 0
 
       hasData = true
     } catch (e) {
@@ -343,31 +343,48 @@ Panel {
     }
   }
 
-  function refresh() {
-    if (!statsProc.running) statsProc.running = true
+  readonly property string statsScript: String(Qt.resolvedUrl("sysmon-stats.sh")).replace(/^file:\/\//, "")
+  property bool didInitialFullPoll: false
+  property bool pendingFullRefresh: false
+
+  function refresh(forceFull) {
+    var wantFull = forceFull === true || root.opened || !root.didInitialFullPoll
+    if (statsProc.running) {
+      if (wantFull) root.pendingFullRefresh = true
+      return
+    }
+    statsProc.command = wantFull ? [root.statsScript] : [root.statsScript, "--lite"]
+    if (wantFull) root.didInitialFullPoll = true
+    statsProc.running = true
   }
 
   onOpenedChanged: {
     if (opened) {
-      refresh()
+      refresh(true)
     }
   }
 
   Process {
     id: statsProc
-    command: [String(Qt.resolvedUrl("sysmon-stats.sh")).replace(/^file:\/\//, "")]
+    command: [root.statsScript]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: root.parseStats(text)
     }
+    onRunningChanged: {
+      if (!running && root.pendingFullRefresh) {
+        root.pendingFullRefresh = false
+        root.refresh(true)
+      }
+    }
   }
 
   Timer {
-    interval: root.opened ? 1500 : 3000
+    interval: root.opened ? 1500 : (root.showPercentage ? 3000 : 5000)
     running: true
     repeat: true
     triggeredOnStart: true
-    onTriggered: root.refresh()
+    onTriggered: root.refresh(false)
   }
 
   BarIconButton {
