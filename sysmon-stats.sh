@@ -1,6 +1,73 @@
 #!/bin/bash
 set -euo pipefail
 
+# Lightweight bar/tooltip poll when the popup panel is closed:
+# avoids heavy forks (ps, ss, systemctl, lspci, df, ip, nvidia-smi).
+if [[ "${1:-}" == "--lite" ]]; then
+  gpu_pct=0
+  gpu_rc6=0
+  IFS='.' read -r _sec _usec <<< "${EPOCHREALTIME:-0.000}"
+  now_ms=$(( 10#${_sec:-0} * 1000 + 10#${_usec:0:3} ))
+
+  for f in /sys/class/drm/card*/gt/gt0/rc6_residency_ms /sys/class/drm/card*/gt_rc6_residency_ms; do
+    if [[ -r "$f" ]]; then
+      read -r gpu_rc6 < "$f" 2>/dev/null || gpu_rc6=0
+      break
+    fi
+  done
+
+  for f in /sys/class/drm/card*/device/gpu_busy_percent; do
+    if [[ -r "$f" ]]; then
+      read -r gpu_pct < "$f" 2>/dev/null || gpu_pct=0
+      break
+    fi
+  done
+
+  has_battery="false"
+  battery_pct=0
+  battery_status=""
+  for b in /sys/class/power_supply/BAT*; do
+    if [[ -d "$b" ]] && [[ -r "$b/present" ]]; then
+      read -r _pres < "$b/present" 2>/dev/null || _pres=0
+      if [[ "$_pres" == "1" ]]; then
+        has_battery="true"
+        read -r battery_pct < "$b/capacity" 2>/dev/null || battery_pct=0
+        read -r battery_status < "$b/status" 2>/dev/null || battery_status="Unknown"
+        break
+      fi
+    fi
+  done
+
+  awk \
+    -v gpu_pct="${gpu_pct:-0}" \
+    -v gpu_rc6="${gpu_rc6:-0}" \
+    -v now_ms="${now_ms:-0}" \
+    -v has_battery="$has_battery" \
+    -v battery_pct="${battery_pct:-0}" \
+    -v battery_status="${battery_status//\"/}" '
+    FILENAME == "/proc/stat" && FNR == 1 {
+      idle = $5
+      total = 0
+      for (i = 2; i <= NF; i++) total += $i
+    }
+    FILENAME == "/proc/meminfo" {
+      if ($1 == "MemTotal:") mtotal = $2
+      else if ($1 == "MemAvailable:") mavail = $2
+    }
+    FILENAME == "/proc/net/dev" && FNR > 2 && $1 !~ /^lo:/ {
+      rx += $2
+      tx += $10
+    }
+    END {
+      mused = (mtotal > mavail) ? (mtotal - mavail) : 0
+      mpct = (mtotal > 0) ? (mused / mtotal) * 100 : 0
+      printf "{\"cpu_idle\": %d, \"cpu_total\": %d, \"mem_used_mb\": %d, \"mem_total_mb\": %d, \"mem_pct\": %.1f, \"gpu_pct\": %d, \"gpu_rc6_ms\": %s, \"gpu_timestamp_ms\": %s, \"net_rx_bytes\": %d, \"net_tx_bytes\": %d, \"has_battery\": %s, \"battery_pct\": %d, \"battery_status\": \"%s\"}\n", \
+        idle, total, mused/1024, mtotal/1024, mpct, gpu_pct, gpu_rc6, now_ms, (rx ? rx : 0), (tx ? tx : 0), has_battery, battery_pct, battery_status
+    }
+  ' /proc/stat /proc/meminfo /proc/net/dev
+  exit 0
+fi
+
 # CPU stats (idle & total jiffies)
 awk '
 NR==1 {
