@@ -23,8 +23,6 @@ Panel {
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
   property bool showPercentage: setting("showPercentage", false) === true
   property string defaultTop: setting("defaultTop", "btop")
-  // Threshold notifications (hot CPU/GPU, low battery, full disk/RAM, firewall off, ...)
-  property bool alertsEnabled: setting("alerts", true) !== false
 
   property var availableTops: ["btop"]
   readonly property var advancedTops: availableTops.filter(function(t) { return t !== "top" || availableTops.length === 1 })
@@ -63,18 +61,6 @@ Panel {
     if (!mb || mb <= 0) return "0 MB"
     if (mb < 10) return mb.toFixed(1) + " MB"
     return Math.round(mb) + " MB"
-  }
-
-  function toggleAlerts() {
-    alertsEnabled = !alertsEnabled
-    root.settings = Object.assign({}, root.settings, { alerts: alertsEnabled })
-    if (root.bar && root.bar.shell) root.bar.shell.updateEntryInline(root.moduleName, root.settings)
-    root.notify("low", "System Monitor alerts " + (alertsEnabled ? "on" : "off"),
-      alertsEnabled ? "You'll be notified about heat, low battery, full disks and more." : "Threshold notifications are muted.")
-  }
-
-  function notify(urgency, title, body) {
-    Quickshell.execDetached(["notify-send", "-a", "System Monitor", "-u", urgency, title, body])
   }
 
   function togglePercentage() {
@@ -180,7 +166,6 @@ Panel {
     function toggle(): void { root.toggle() }
     function togglePercentage(): void { root.togglePercentage() }
     function setTab(tab: int): void { root.currentTab = Math.max(0, Math.min(2, tab)) }
-    function toggleAlerts(): void { root.toggleAlerts() }
     function sortProcesses(by: string): void {
       if (by === root.procSortBy) {
         root.procSortDesc = !root.procSortDesc
@@ -280,17 +265,6 @@ Panel {
   property int connTotal: 0
   property int listenCount: 0
 
-  // Alert bookkeeping: each alert fires once, then re-arms only after the value
-  // has clearly recovered (hysteresis), so a reading hovering at the threshold
-  // can't spam notifications.
-  property var alertState: ({})
-  property var prevFwActive: null
-  property string prevFwName: ""
-  property real highCpuSince: 0
-  property int fullSamplesWanted: 0
-  property real lastFullSampleMs: 0
-  property int statsFailures: 0
-
   readonly property string statsScript: String(Qt.resolvedUrl("sysmon-stats.sh")).replace(/^file:\/\//, "")
 
   function formatMinutes(m) {
@@ -299,103 +273,9 @@ Panel {
     return h > 0 ? (h + "h " + (mm < 10 ? "0" : "") + mm + "m") : (mm + "m")
   }
 
-  function setAlert(key, value) {
-    var next = Object.assign({}, alertState)
-    next[key] = value
-    alertState = next
-  }
-
-  function alertEdge(key, fireWhen, rearmWhen, urgency, title, body) {
-    var fired = alertState[key] === true
-    if (!fired && fireWhen) {
-      setAlert(key, true)
-      if (alertsEnabled) notify(urgency, title, body)
-    } else if (fired && rearmWhen) {
-      setAlert(key, false)
-    }
-  }
-
-  function procsFresh(nowMs) {
-    return nowMs - lastFullSampleMs <= 5000 && allProcs.length > 0
-  }
-
-  function topCpuHint(nowMs) {
-    if (!procsFresh(nowMs) || topProcs.length === 0) return ""
-    var p = topProcs[0]
-    return " Top: " + (p.name || p.comm) + " (" + (p.cpu || 0).toFixed(0) + "%)."
-  }
-
-  function topMemHint(nowMs) {
-    if (!procsFresh(nowMs)) return ""
-    var best = null
-    for (var i = 0; i < allProcs.length; i++)
-      if (!best || (allProcs[i].mem || 0) > (best.mem || 0)) best = allProcs[i]
-    return best ? (" Largest: " + (best.name || best.comm) + " (" + formatProcMem(best.mem) + ").") : ""
-  }
-
-  function checkAlerts(nowMs) {
-    alertEdge("cpuTemp", cpuTemp >= 90, cpuTemp > 0 && cpuTemp <= 80, "critical",
-      "CPU is running hot", "CPU at " + cpuTemp + "°C." + topCpuHint(nowMs))
-    alertEdge("gpuTemp", !gpuTempShared && gpuTemp >= 90, gpuTemp <= 80, "critical",
-      gpuName + " is running hot", "GPU at " + gpuTemp + "°C.")
-    alertEdge("mem", memPercent >= 92, memPercent <= 85, "critical",
-      "Memory almost full", memUsedMb + " / " + memTotalMb + " MB in use." + topMemHint(nowMs))
-    alertEdge("disk", diskPercent >= 90, diskPercent <= 87, "normal",
-      "Disk almost full", "/ is " + diskPercent + "% full (" + diskUsed + " of " + diskTotal + ").")
-    alertEdge("home", homeTotal !== "" && homePercent >= 90, homePercent <= 87, "normal",
-      "Home disk almost full", "/home is " + homePercent + "% full (" + homeUsed + " of " + homeTotal + ").")
-
-    var discharging = batteryStatus === "Discharging"
-    var left = batteryMinutes > 0 ? (" About " + formatMinutes(batteryMinutes) + " left.") : ""
-    alertEdge("bat15", hasBattery && discharging && batteryPercent <= 15 && batteryPercent > 5,
-      !discharging || batteryPercent >= 20, "normal", "Battery low", batteryPercent + "% remaining." + left)
-    alertEdge("bat5", hasBattery && discharging && batteryPercent <= 5,
-      !discharging || batteryPercent >= 10, "critical", "Battery critically low", batteryPercent + "% remaining. Plug in now." + left)
-
-    // Firewall: notify on change only, never just because it was off at login.
-    if (prevFwActive === true && !fwActive && alertsEnabled)
-      notify("critical", "Firewall turned off", prevFwName + " is no longer active.")
-    else if (prevFwActive === false && fwActive && alertsEnabled)
-      notify("low", "Firewall on", fwName + " is active.")
-    prevFwActive = fwActive
-    prevFwName = fwName
-
-    // Sustained CPU load: >=90% for a minute. When the panel is closed the bar
-    // samples skip the process list, so ask for two full samples first (the
-    // first only seeds the per-process deltas) and name the culprit.
-    if (cpuPercent >= 90) {
-      if (highCpuSince === 0) highCpuSince = nowMs
-    } else if (cpuPercent < 70) {
-      highCpuSince = 0
-      if (alertState.cpuBusy === true) setAlert("cpuBusy", false)
-    }
-    if (highCpuSince > 0 && nowMs - highCpuSince >= 60000 && alertState.cpuBusy !== true) {
-      if (root.opened || (fullSamplesWanted === 0 && procsFresh(nowMs))) {
-        setAlert("cpuBusy", true)
-        if (alertsEnabled)
-          notify("normal", "CPU busy for over a minute", "CPU at " + cpuPercent + "%." + topCpuHint(nowMs))
-      } else if (fullSamplesWanted === 0) {
-        fullSamplesWanted = 2
-      }
-    }
-  }
-
-  function handleStatsOutput(raw) {
-    if (parseStats(raw)) {
-      if (statsFailures >= 3) notify("low", "System Monitor recovered", "Stats are updating again.")
-      statsFailures = 0
-      return
-    }
-    statsFailures++
-    if (statsFailures === 3)
-      notify("critical", "System Monitor stopped updating",
-        "sysmon-stats.sh returned no valid data. Run it in a terminal to see the error.")
-  }
-
   function parseStats(raw) {
     try {
       var data = JSON.parse(raw)
-      var nowMs = data.timestamp_ms || data.gpu_timestamp_ms || Date.now()
       var fullSample = data.mode !== "lite"
       if (prevCpuTotal > 0 && data.cpu_total > prevCpuTotal) {
         var dIdle = data.cpu_idle - prevCpuIdle
@@ -487,8 +367,6 @@ Panel {
       if (fullSample) {
         topProcs = data.top_procs || []
         allProcs = data.all_procs || []
-        lastFullSampleMs = nowMs
-        if (fullSamplesWanted > 0) fullSamplesWanted--
       }
       netProcs = data.net_procs || []
       netConns = data.net_conns || []
@@ -501,18 +379,17 @@ Panel {
       listenCount = data.listen_count || 0
 
       hasData = true
-      checkAlerts(nowMs)
       return true
     } catch (e) {
       return false
     }
   }
 
-  // Full samples (process list) only while the panel is open, or when an
-  // alert needs to name a process; the bar itself only needs the cheap fields.
+  // Full samples (process list) only while the panel is open;
+  // the bar itself only needs the cheap fields.
   function refresh() {
     if (statsProc.running) return
-    statsProc.command = (root.opened || root.fullSamplesWanted > 0)
+    statsProc.command = root.opened
       ? [root.statsScript]
       : [root.statsScript, "--lite"]
     statsProc.running = true
@@ -529,7 +406,7 @@ Panel {
     command: [root.statsScript, "--lite"]
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: root.handleStatsOutput(text)
+      onStreamFinished: root.parseStats(text)
     }
   }
 
